@@ -1,0 +1,908 @@
+import { useState, useEffect, useRef, useCallback } from 'react'
+import {
+  collection, doc, getDocs, addDoc, updateDoc, deleteDoc,
+  onSnapshot, query, orderBy, serverTimestamp
+} from 'firebase/firestore'
+import {
+  ref, uploadBytesResumable, getDownloadURL, deleteObject
+} from 'firebase/storage'
+import { db, storage } from './firebase.js'
+
+// ─── LOGO (Base64 — الهيئات الطلابية AUST) ──────────────────────────────────
+const LOGO_B64 = `data:image/jpeg;base64,/9j/4AAQSkZJRgABAQAAAQABAAD/2wBDAAgGBgcGBQgHBwcJCQgKDBQNDAsLDBkSEw8UHRofHh0aHBwgJC4nICIsIxwcKDcpLDAxNDQ0Hyc5PTgyPC4zNDL/2wBDAQkJCQwLDBgNDRgyIRwhMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjL/wAARCABAAEADASIAAhEBAxEB/8QAGwAAAgMBAQEAAAAAAAAAAAAABAUCAwYBAAf/xAAuEAACAQMDAwMEAgMBAAAAAAABAgMABBEFEiExQRNRYXGBkQYiobHB0fDh8f/EABgBAAMBAQAAAAAAAAAAAAAAAAECAwAE/8QAIhEAAgIBBAMBAAAAAAAAAAAAAQIAEQMSITFBUWGR/9oADAMBAAIRAxEAPwBxRRXLNKsELyucKilif0FZzVWaKKKcCiiigCivJZI4lLSOqKPJiQKqbvWmkIisvdJMrElFBII+Rxn6VdGjOQSdqL5RRWd03WbO/QCORVmxzE5ww+aWan1VNO3LFte4H8Y+1fJ5NFW2WaKjWN3Fd26TQsGRhkeRHgRU1BZRRRQBRRRQBRRRQGf1TU4dLsZLmT5x8KvdjwBVBquqXupTbpziMfpjj8dvNX3WZiLdraNsF5AGx5gfev9FsLcRiVkVrqJeTnIB9jXQ8eDnPZFjX+Z1LVZ2ydPaVRqupR3d59ltyHgiYqWB+92PIq+awAqAAAAADAAHAFZ0s0n3mPcGdY8enHeun0djJp1uWbJKAEn5FYeUfLMK1x8VxsQcooordSCiiigCiiigCiiigFOoQGexnhUgNJGygkdMgiqBoV1d2mqR2ocfR3W1bWTwTHdwPmN6vuqRPLp1wkalmKHCgZJrC6t0/qt5dS3EljaOZJWYmWUrgnxI44rpx3AAOX1LJp+oJd6e07xNE0UjxurqQQRtJ4P51HcXlnp1uqb2RExhF5b9k8/8AMVDp2j6n/wBV3t/JHGsMkeyNS5YFSeuQAOc1RWFmunXJVl32Vw5aFioEkbEksp8DnPB7/Y1t/p0c95P3pz28KqxU/SKKKkRRRRQBRRRQBRRRQBUF7aW9/aSW1zGJIZBhkPf+u9T0UAqS9sdLtJbq6lJjjBLHklj2AGeSew8aWJpkCXK3F1czXjocxiYjajek8DPbjNWGpRW7afcx3YH0ssTLICM7c8HNUQ6R0m2aRrGa7sWkJZ/pZijlj5rnHPxxUydk2jKVasMR3yWZHzYUCiistYKKKKACiiigAooooAKKKKAP/9k=`
+
+// ─── CONSTANTS ───────────────────────────────────────────────────────────────
+const WA = '963941313940'
+const ADMIN_PASS = 'aust@admin'
+
+const CONTACT_NUMBERS = [
+  { label: 'ممثل السنة الأولى', number: '+963 941 313 940', wa: true },
+]
+
+function timeAgo(ts) {
+  if (!ts) return ''
+  const ms = ts?.toDate ? ts.toDate().getTime() : ts
+  const m = Math.floor((Date.now() - ms) / 60000)
+  if (m < 1)  return 'الآن'
+  if (m < 60) return `منذ ${m} دقيقة`
+  const h = Math.floor(m / 60)
+  if (h < 24) return `منذ ${h} ساعة`
+  return `منذ ${Math.floor(h / 24)} يوم`
+}
+
+function fmtBytes(b) {
+  if (!b) return ''
+  if (b < 1024) return `${b} B`
+  if (b < 1048576) return `${(b/1024).toFixed(1)} KB`
+  return `${(b/1048576).toFixed(1)} MB`
+}
+
+// ══════════════════════════════════════════════════════════════════════════════
+//  ROOT APP
+// ══════════════════════════════════════════════════════════════════════════════
+export default function App() {
+  const [view, setView]       = useState('student') // student | login | admin
+  const [pass, setPass]       = useState('')
+  const [loginErr, setLoginErr] = useState('')
+  const [toast, setToast]     = useState(null)
+  const [selSubject, setSel]  = useState(null)
+
+  // Firebase collections live state
+  const [subjects, setSubjects] = useState([])
+  const [news, setNews]         = useState([])
+  const [config, setConfig]     = useState({ tip: '', contacts: CONTACT_NUMBERS })
+  const [loading, setLoading]   = useState(true)
+
+  // ── Realtime listeners ──
+  useEffect(() => {
+    const unsub1 = onSnapshot(
+      query(collection(db, 'subjects'), orderBy('order', 'asc')),
+      snap => setSubjects(snap.docs.map(d => ({ id: d.id, ...d.data() })))
+    )
+    const unsub2 = onSnapshot(
+      query(collection(db, 'news'), orderBy('ts', 'desc')),
+      snap => setNews(snap.docs.map(d => ({ id: d.id, ...d.data() })))
+    )
+    const unsub3 = onSnapshot(doc(db, 'config', 'main'), snap => {
+      if (snap.exists()) setConfig(snap.data())
+      setLoading(false)
+    })
+    return () => { unsub1(); unsub2(); unsub3() }
+  }, [])
+
+  const notify = (msg, type = 'ok') => {
+    setToast({ msg, type })
+    setTimeout(() => setToast(null), 3000)
+  }
+
+  const login = () => {
+    if (pass === ADMIN_PASS) { setView('admin'); setLoginErr(''); setPass('') }
+    else setLoginErr('كلمة المرور غير صحيحة')
+  }
+
+  if (loading) return <Splash />
+
+  return (
+    <div style={S.app}>
+      <style>{CSS}</style>
+
+      {/* Toast */}
+      {toast && (
+        <div className="toast fade-in" style={{
+          background: toast.type === 'ok' ? '#0d2b0d' : '#2b0d0d',
+          borderColor: toast.type === 'ok' ? '#1a5c1a' : '#5c1a1a',
+          color: toast.type === 'ok' ? '#5eeb5e' : '#eb5e5e',
+        }}>
+          {toast.msg}
+        </div>
+      )}
+
+      {view === 'student' && (
+        <StudentView
+          subjects={subjects} news={news} config={config}
+          goAdmin={() => setView('login')}
+          selSubject={selSubject} setSel={setSel}
+          notify={notify}
+        />
+      )}
+      {view === 'login' && (
+        <LoginView pass={pass} setPass={setPass} err={loginErr} onLogin={login} back={() => setView('student')} />
+      )}
+      {view === 'admin' && (
+        <AdminView
+          subjects={subjects} news={news} config={config}
+          logout={() => setView('student')} notify={notify}
+        />
+      )}
+    </div>
+  )
+}
+
+// ══════════════════════════════════════════════════════════════════════════════
+//  SPLASH
+// ══════════════════════════════════════════════════════════════════════════════
+function Splash() {
+  return (
+    <div style={{ minHeight: '100vh', display: 'flex', alignItems: 'center', justifyContent: 'center', background: '#060608' }}>
+      <div style={{ textAlign: 'center' }}>
+        <img src={LOGO_B64} alt="AUST" style={{ width: 80, height: 80, objectFit: 'contain', opacity: 0.7, marginBottom: 20 }} />
+        <div className="spin" style={{ width: 28, height: 28, border: '2px solid #1e3a1e', borderTopColor: '#4ade80', borderRadius: '50%', margin: '0 auto' }} />
+      </div>
+    </div>
+  )
+}
+
+// ══════════════════════════════════════════════════════════════════════════════
+//  STUDENT VIEW
+// ══════════════════════════════════════════════════════════════════════════════
+function StudentView({ subjects, news, config, goAdmin, selSubject, setSel, notify }) {
+  return (
+    <div style={S.page}>
+
+      {/* ── Hero Header ── */}
+      <header style={S.header}>
+        <div style={S.headerBg} />
+        <div style={S.headerContent}>
+          <div style={S.logoWrap}>
+            <img src={LOGO_B64} alt="AUST" style={S.logo} />
+            <div>
+              <div style={S.siteTag}>الهيئات الطلابية</div>
+              <h1 style={S.siteTitle}>ملفات السنة الأولى</h1>
+              <div style={S.siteSub}>جامعة AUST · {subjects.length} مادة · {subjects.reduce((a,s)=>a+(s.files?.length||0),0)} ملف</div>
+            </div>
+          </div>
+          <button onClick={goAdmin} className="admin-btn">⊕ إدارة</button>
+        </div>
+      </header>
+
+      {/* ── Tip Banner ── */}
+      {config?.tip && (
+        <div style={S.tipBanner}>
+          <span style={S.tipIcon}>💡</span>
+          <p style={S.tipText}>{config.tip}</p>
+        </div>
+      )}
+
+      {/* ── NEWS ── */}
+      {news.length > 0 && (
+        <section style={S.section}>
+          <SectionHead label="آخر أخبار الدفعة" badge={news.some(n=>n.urgent) ? 'عاجل' : null} />
+          <div style={S.newsList}>
+            {news.map((item, i) => <NewsCard key={item.id} item={item} i={i} notify={notify} />)}
+          </div>
+        </section>
+      )}
+
+      {/* ── SUBJECTS ── */}
+      <section style={S.section}>
+        <SectionHead label="المواد الدراسية" />
+        <div style={S.subGrid}>
+          {subjects.map((sub, i) => (
+            <SubjectTile key={sub.id} sub={sub} i={i} onClick={() => setSel(sub)} />
+          ))}
+          {subjects.length === 0 && (
+            <div style={{ gridColumn: '1/-1', textAlign: 'center', padding: '60px 0', color: '#3a3a3a', fontSize: 14 }}>
+              لا توجد مواد بعد — ادخل لوحة التحكم لإضافة مواد
+            </div>
+          )}
+        </div>
+      </section>
+
+      {/* ── CONTACT / FOOTER ── */}
+      <footer style={S.footer}>
+        <div style={S.contactCard}>
+          <div style={S.contactHead}>
+            <span style={S.contactIcon}>◎</span>
+            <span>تواصل مع الهيئات الطلابية</span>
+          </div>
+          <div style={S.contactGrid}>
+            {(config?.contacts || CONTACT_NUMBERS).map((c, i) => (
+              <div key={i} style={S.contactItem}>
+                <div style={S.contactName}>{c.label}</div>
+                <div style={S.contactNum} dir="ltr">{c.number}</div>
+                {c.wa && (
+                  <a href={`https://wa.me/${c.number.replace(/\D/g,'').replace(/^0/,'963')}?text=${encodeURIComponent('السلام عليكم، تواصلت معك من موقع ملفات AUST 📚')}`}
+                    target="_blank" rel="noreferrer">
+                    <button className="btn-wa">
+                      <WAIcon size={14} /> فتح واتساب
+                    </button>
+                  </a>
+                )}
+              </div>
+            ))}
+          </div>
+        </div>
+        <div style={S.footerBar}>
+          <span>AUST · الهيئات الطلابية · السنة الأولى</span>
+          <span style={{ color: '#252525' }}>جميع الحقوق محفوظة © {new Date().getFullYear()}</span>
+        </div>
+      </footer>
+
+      {/* ── SUBJECT MODAL ── */}
+      {selSubject && (
+        <Modal onClose={() => setSel(null)}>
+          <div style={S.modalHero}>
+            <span style={S.modalIcon}>{selSubject.icon || '📁'}</span>
+            <div>
+              <h2 style={S.modalTitle}>{selSubject.name}</h2>
+              <p style={S.modalDesc}>{selSubject.desc}</p>
+            </div>
+          </div>
+          <div style={S.fileList}>
+            {(selSubject.files || []).length === 0 && (
+              <div style={{ textAlign: 'center', padding: '32px 0', color: '#444', fontSize: 13 }}>لا توجد ملفات بعد</div>
+            )}
+            {(selSubject.files || []).map(f => (
+              <a key={f.id} href={f.url} target="_blank" rel="noreferrer" className="file-row"
+                style={S.fileRow}>
+                <span style={S.fileExt}>{f.name?.split('.').pop()?.toUpperCase() || 'FILE'}</span>
+                <div style={{ flex: 1, minWidth: 0 }}>
+                  <div style={S.fileName}>{f.name}</div>
+                  {f.size && <div style={S.fileSize}>{fmtBytes(f.size)}</div>}
+                </div>
+                <span style={S.fileArrow}>↓ تحميل</span>
+              </a>
+            ))}
+          </div>
+        </Modal>
+      )}
+    </div>
+  )
+}
+
+// ── Subject Tile ──
+function SubjectTile({ sub, i, onClick }) {
+  const colors = ['#1a2a3a','#1a3a2a','#2a1a3a','#3a2a1a','#3a1a2a','#1a3a3a']
+  const bg = colors[i % colors.length]
+  return (
+    <div className="sub-tile animate-in" style={{ ...S.subTile, '--tile-bg': bg, animationDelay: `${i*0.07}s` }} onClick={onClick}>
+      <div style={S.tileAccent} />
+      <div style={S.tileIcon}>{sub.icon || '📁'}</div>
+      <div style={S.tileName}>{sub.name}</div>
+      <div style={S.tileDesc}>{sub.desc}</div>
+      <div style={S.tileFoot}>
+        <span style={S.tileCount}>{(sub.files||[]).length} ملف</span>
+        <span style={S.tileArrow}>→</span>
+      </div>
+    </div>
+  )
+}
+
+// ── News Card ──
+function NewsCard({ item, i, notify }) {
+  const [open, setOpen]     = useState(false)
+  const [copied, setCopied] = useState(false)
+  const copy = e => {
+    e.stopPropagation()
+    navigator.clipboard?.writeText(`📢 ${item.title}\n\n${item.body}\n\n— AUST · السنة الأولى`)
+      .then(() => { setCopied(true); notify('تم نسخ الخبر ✓'); setTimeout(()=>setCopied(false),2200) })
+  }
+  return (
+    <div className={`news-item animate-in${item.urgent?' urgent':''}`}
+      style={{ animationDelay: `${i*0.07}s` }}
+      onClick={() => setOpen(!open)}>
+      <div style={S.newsTop}>
+        <div style={{ display:'flex', alignItems:'center', gap:8, flex:1, minWidth:0 }}>
+          {item.urgent && <span style={S.urgentBadge}>⚡ عاجل</span>}
+          <span style={S.newsTitle}>{item.title}</span>
+        </div>
+        <span style={S.newsChevron}>{open?'▲':'▼'}</span>
+      </div>
+      {!open && <p style={S.newsPreview}>{item.body}</p>}
+      {open && (
+        <div style={{ marginTop: 14 }}>
+          <p style={S.newsBody}>{item.body}</p>
+          <div style={S.newsMeta}>
+            <span style={S.newsTime}>⊙ {timeAgo(item.ts)}</span>
+            <button onClick={copy} className={`copy-btn${copied?' copied':''}`}>
+              {copied ? '✓ تم النسخ' : '⎘ نسخ'}
+            </button>
+          </div>
+        </div>
+      )}
+    </div>
+  )
+}
+
+// ── Section Head ──
+function SectionHead({ label, badge }) {
+  return (
+    <div style={S.sectionHead}>
+      <span style={S.sectionLabel}>{label}</span>
+      <div style={S.sectionLine} />
+      {badge && <span style={S.sectionBadge}>{badge}</span>}
+    </div>
+  )
+}
+
+// ══════════════════════════════════════════════════════════════════════════════
+//  LOGIN
+// ══════════════════════════════════════════════════════════════════════════════
+function LoginView({ pass, setPass, err, onLogin, back }) {
+  return (
+    <div style={S.loginWrap}>
+      <div className="animate-in" style={S.loginCard}>
+        <img src={LOGO_B64} alt="AUST" style={{ width:70, height:70, objectFit:'contain', margin:'0 auto 20px', display:'block' }} />
+        <div style={S.loginTitle}>لوحة تحكم الهيئات الطلابية</div>
+        <div style={S.loginSub}>AUST · Admin Access</div>
+        <input className="input-dark" type="password" placeholder="كلمة المرور" value={pass}
+          onChange={e=>setPass(e.target.value)} onKeyDown={e=>e.key==='Enter'&&onLogin()}
+          style={{ marginTop: 28, marginBottom: 12 }} />
+        {err && <div style={S.loginErr}>{err}</div>}
+        <button className="btn-primary" onClick={onLogin} style={{ width:'100%', padding:13, marginTop:4 }}>دخول</button>
+        <button onClick={back} style={S.backBtn}>← العودة للموقع</button>
+      </div>
+    </div>
+  )
+}
+
+// ══════════════════════════════════════════════════════════════════════════════
+//  ADMIN VIEW
+// ══════════════════════════════════════════════════════════════════════════════
+function AdminView({ subjects, news, config, logout, notify }) {
+  const [tab, setTab]   = useState('subjects')
+  const [subModal, setSM]  = useState(null)  // null | 'new' | subject
+  const [newsModal, setNM] = useState(null)  // null | 'new' | news item
+  const [cfgModal, setCM]  = useState(false)
+
+  return (
+    <div style={S.adminWrap}>
+      {/* Sidebar */}
+      <aside style={S.sidebar}>
+        <div style={S.sideTop}>
+          <img src={LOGO_B64} alt="AUST" style={{ width:48, height:48, objectFit:'contain', display:'block', margin:'0 auto 14px' }} />
+          <div style={S.sideName}>لوحة التحكم</div>
+          <div style={S.sideSub}>AUST · الهيئات الطلابية</div>
+        </div>
+        <nav style={S.sideNav}>
+          {[['subjects','📚','المواد'],['news','📢','الأخبار'],['config','⚙️','الإعدادات']].map(([k,ic,lb])=>(
+            <button key={k} onClick={()=>setTab(k)} className={`nav-btn${tab===k?' active':''}`}>
+              <span>{ic}</span><span>{lb}</span>
+            </button>
+          ))}
+        </nav>
+        <button className="btn-logout" onClick={logout}>× خروج</button>
+      </aside>
+
+      {/* Main */}
+      <main style={S.adminMain}>
+
+        {/* ─ SUBJECTS TAB ─ */}
+        {tab === 'subjects' && (
+          <div>
+            <AdminHead title="المواد الدراسية" sub={`${subjects.length} مادة — ${subjects.reduce((a,s)=>a+(s.files?.length||0),0)} ملف`}>
+              <button className="btn-primary" onClick={() => setSM('new')}>+ مادة جديدة</button>
+            </AdminHead>
+            {subjects.map(s => (
+              <AdminSubjectRow key={s.id} sub={s} notify={notify} onEdit={() => setSM(s)} />
+            ))}
+            {subjects.length === 0 && <EmptyState label="لا توجد مواد بعد" />}
+          </div>
+        )}
+
+        {/* ─ NEWS TAB ─ */}
+        {tab === 'news' && (
+          <div>
+            <AdminHead title="الأخبار والإعلانات" sub={`${news.length} خبر منشور`}>
+              <button className="btn-primary" onClick={() => setNM('new')}>+ خبر جديد</button>
+            </AdminHead>
+            {news.map(n => (
+              <AdminNewsRow key={n.id} item={n} notify={notify} onEdit={() => setNM(n)} />
+            ))}
+            {news.length === 0 && <EmptyState label="لا توجد أخبار بعد" />}
+          </div>
+        )}
+
+        {/* ─ CONFIG TAB ─ */}
+        {tab === 'config' && (
+          <ConfigPanel config={config} notify={notify} />
+        )}
+      </main>
+
+      {/* Modals */}
+      {subModal && (
+        <SubjectModal
+          sub={subModal === 'new' ? null : subModal}
+          onClose={() => setSM(null)}
+          notify={notify}
+        />
+      )}
+      {newsModal && (
+        <NewsModal
+          item={newsModal === 'new' ? null : newsModal}
+          onClose={() => setNM(null)}
+          notify={notify}
+        />
+      )}
+    </div>
+  )
+}
+
+// ── Admin Subject Row ──
+function AdminSubjectRow({ sub, notify, onEdit }) {
+  const [expanded, setExpanded] = useState(false)
+  const [uploading, setUploading] = useState(false)
+  const [progress, setProgress]   = useState(0)
+  const fileRef = useRef()
+
+  const deleteSubject = async () => {
+    if (!confirm(`حذف مادة "${sub.name}" وجميع ملفاتها؟`)) return
+    try {
+      // delete files from storage
+      for (const f of (sub.files||[])) {
+        if (f.storagePath) {
+          await deleteObject(ref(storage, f.storagePath)).catch(()=>{})
+        }
+      }
+      await deleteDoc(doc(db, 'subjects', sub.id))
+      notify('تم حذف المادة ✓')
+    } catch(e) { notify('خطأ: ' + e.message, 'err') }
+  }
+
+  const uploadFile = async (file) => {
+    if (!file) return
+    setUploading(true); setProgress(0)
+    try {
+      const path = `subjects/${sub.id}/${Date.now()}_${file.name}`
+      const storageRef = ref(storage, path)
+      const task = uploadBytesResumable(storageRef, file)
+      task.on('state_changed',
+        snap => setProgress(Math.round(snap.bytesTransferred/snap.totalBytes*100)),
+        err => { notify('خطأ في الرفع: ' + err.message, 'err'); setUploading(false) },
+        async () => {
+          const url = await getDownloadURL(task.snapshot.ref)
+          const newFile = { id: `f_${Date.now()}`, name: file.name, url, storagePath: path, size: file.size, uploadedAt: Date.now() }
+          const updated = [...(sub.files||[]), newFile]
+          await updateDoc(doc(db, 'subjects', sub.id), { files: updated })
+          notify(`✓ تم رفع ${file.name}`)
+          setUploading(false)
+        }
+      )
+    } catch(e) { notify('خطأ: ' + e.message, 'err'); setUploading(false) }
+  }
+
+  const deleteFile = async (fileId, storagePath) => {
+    if (!confirm('حذف هذا الملف؟')) return
+    try {
+      if (storagePath) await deleteObject(ref(storage, storagePath)).catch(()=>{})
+      const updated = (sub.files||[]).filter(f=>f.id!==fileId)
+      await updateDoc(doc(db, 'subjects', sub.id), { files: updated })
+      notify('تم حذف الملف ✓')
+    } catch(e) { notify('خطأ: ' + e.message, 'err') }
+  }
+
+  return (
+    <div style={S.adminRow}>
+      <div style={S.adminRowHead}>
+        <span style={S.adminRowIcon}>{sub.icon||'📁'}</span>
+        <div style={{ flex:1 }}>
+          <div style={S.adminRowName}>{sub.name}</div>
+          <div style={S.adminRowMeta}>{(sub.files||[]).length} ملف · {sub.desc}</div>
+        </div>
+        <div style={{ display:'flex', gap:8 }}>
+          <button className="btn-ghost sm" onClick={onEdit}>تعديل</button>
+          <button className="btn-ghost sm" onClick={()=>setExpanded(!expanded)}>{expanded?'▲':'▼'} الملفات</button>
+          <button className="btn-danger sm" onClick={deleteSubject}>×</button>
+        </div>
+      </div>
+
+      {expanded && (
+        <div style={S.adminRowBody}>
+          {(sub.files||[]).map(f => (
+            <div key={f.id} style={S.adminFileRow}>
+              <span style={S.fileExtBadge}>{f.name?.split('.').pop()?.toUpperCase()||'FILE'}</span>
+              <span style={{ flex:1, fontSize:13, color:'#bbb', overflow:'hidden', textOverflow:'ellipsis', whiteSpace:'nowrap' }}>{f.name}</span>
+              {f.size && <span style={{ fontSize:11, color:'#555' }}>{fmtBytes(f.size)}</span>}
+              <a href={f.url} target="_blank" rel="noreferrer">
+                <button className="btn-ghost sm">↗ عرض</button>
+              </a>
+              <button className="btn-danger sm" onClick={()=>deleteFile(f.id, f.storagePath)}>×</button>
+            </div>
+          ))}
+          {(sub.files||[]).length===0 && <div style={{ color:'#444', fontSize:13, padding:'8px 0' }}>لا توجد ملفات — ارفع ملفاً أدناه</div>}
+
+          {/* Upload */}
+          <div style={S.uploadArea}>
+            <input type="file" ref={fileRef} style={{ display:'none' }}
+              onChange={e=>uploadFile(e.target.files[0])} />
+            {uploading ? (
+              <div style={S.progressWrap}>
+                <div style={{ ...S.progressBar, width:`${progress}%` }} />
+                <span style={S.progressLabel}>{progress}% جاري الرفع…</span>
+              </div>
+            ) : (
+              <button className="upload-btn" onClick={()=>fileRef.current?.click()}>
+                ⬆ رفع ملف جديد
+              </button>
+            )}
+          </div>
+        </div>
+      )}
+    </div>
+  )
+}
+
+// ── Admin News Row ──
+function AdminNewsRow({ item, notify, onEdit }) {
+  const del = async () => {
+    if (!confirm('حذف هذا الخبر؟')) return
+    await deleteDoc(doc(db, 'news', item.id))
+    notify('تم الحذف ✓')
+  }
+  return (
+    <div style={{ ...S.adminRow, borderColor: item.urgent ? '#4a2020' : '#1a1a1a' }}>
+      <div style={S.adminRowHead}>
+        <div style={{ flex:1 }}>
+          <div style={{ display:'flex', alignItems:'center', gap:8, marginBottom:6 }}>
+            {item.urgent && <span style={S.urgentBadge}>⚡ عاجل</span>}
+            <span style={S.adminRowName}>{item.title}</span>
+          </div>
+          <p style={{ fontSize:12, color:'#666', lineHeight:1.5 }}>{item.body}</p>
+          <div style={{ fontSize:10, color:'#444', marginTop:6 }}>⊙ {timeAgo(item.ts)}</div>
+        </div>
+        <div style={{ display:'flex', gap:8, flexShrink:0 }}>
+          <button className="btn-ghost sm" onClick={onEdit}>تعديل</button>
+          <button className="btn-danger sm" onClick={del}>×</button>
+        </div>
+      </div>
+    </div>
+  )
+}
+
+// ── Config Panel ──
+function ConfigPanel({ config, notify }) {
+  const [tip, setTip]           = useState(config?.tip || '')
+  const [contacts, setContacts] = useState(config?.contacts || CONTACT_NUMBERS)
+
+  const saveTip = async () => {
+    await updateDoc(doc(db, 'config', 'main'), { tip })
+    notify('تم حفظ النصيحة ✓')
+  }
+  const saveContacts = async () => {
+    await updateDoc(doc(db, 'config', 'main'), { contacts })
+    notify('تم حفظ جهات التواصل ✓')
+  }
+  const addContact = () => setContacts([...contacts, { label:'', number:'', wa:false }])
+  const removeContact = i => setContacts(contacts.filter((_,j)=>j!==i))
+  const updateContact = (i, field, val) => {
+    const arr = [...contacts]; arr[i] = {...arr[i],[field]:val}; setContacts(arr)
+  }
+
+  return (
+    <div>
+      <AdminHead title="الإعدادات العامة" sub="نصيحة اليوم وجهات التواصل" />
+
+      {/* Tip */}
+      <div style={S.configSection}>
+        <div style={S.configSectionTitle}>💡 نصيحة اليوم</div>
+        <textarea className="input-dark" rows={3} value={tip} onChange={e=>setTip(e.target.value)}
+          placeholder="اكتب نصيحة اليوم للطلاب…"
+          style={{ resize:'vertical', lineHeight:1.7, marginBottom:12 }} />
+        <button className="btn-primary" onClick={saveTip}>حفظ النصيحة</button>
+      </div>
+
+      {/* Contacts */}
+      <div style={S.configSection}>
+        <div style={S.configSectionTitle}>📞 أرقام التواصل</div>
+        {contacts.map((c, i) => (
+          <div key={i} style={S.contactEditRow}>
+            <input className="input-dark" placeholder="الاسم / الدور" value={c.label}
+              onChange={e=>updateContact(i,'label',e.target.value)} style={{ flex:1 }} />
+            <input className="input-dark" placeholder="+963 9XX XXX XXX" value={c.number}
+              onChange={e=>updateContact(i,'number',e.target.value)} style={{ flex:1 }} dir="ltr" />
+            <label style={S.checkLabel}>
+              <input type="checkbox" checked={c.wa} onChange={e=>updateContact(i,'wa',e.target.checked)} />
+              <span>واتساب</span>
+            </label>
+            <button className="btn-danger sm" onClick={()=>removeContact(i)}>×</button>
+          </div>
+        ))}
+        <div style={{ display:'flex', gap:10, marginTop:10 }}>
+          <button className="btn-ghost" onClick={addContact}>+ إضافة رقم</button>
+          <button className="btn-primary" onClick={saveContacts}>حفظ الأرقام</button>
+        </div>
+      </div>
+    </div>
+  )
+}
+
+// ── Subject Modal (add/edit) ──
+function SubjectModal({ sub, onClose, notify }) {
+  const [form, setForm] = useState({ name:sub?.name||'', icon:sub?.icon||'', desc:sub?.desc||'', order:sub?.order||0 })
+
+  const save = async () => {
+    if (!form.name.trim()) return
+    try {
+      if (sub) {
+        await updateDoc(doc(db,'subjects',sub.id), form)
+        notify('تم التحديث ✓')
+      } else {
+        await addDoc(collection(db,'subjects'), { ...form, files:[], createdAt: serverTimestamp() })
+        notify('تمت إضافة المادة ✓')
+      }
+      onClose()
+    } catch(e) { notify('خطأ: ' + e.message, 'err') }
+  }
+
+  return (
+    <Modal onClose={onClose} title={sub ? 'تعديل المادة' : 'إضافة مادة جديدة'}>
+      <div style={{ display:'grid', gridTemplateColumns:'72px 1fr', gap:10, marginBottom:10 }}>
+        <input className="input-dark" placeholder="أيقونة" value={form.icon} onChange={e=>setForm({...form,icon:e.target.value})} style={{ textAlign:'center', fontSize:20 }} />
+        <input className="input-dark" placeholder="اسم المادة *" value={form.name} onChange={e=>setForm({...form,name:e.target.value})} />
+      </div>
+      <input className="input-dark" placeholder="وصف مختصر" value={form.desc} onChange={e=>setForm({...form,desc:e.target.value})} style={{ marginBottom:10 }} />
+      <input className="input-dark" placeholder="الترتيب (رقم)" type="number" value={form.order} onChange={e=>setForm({...form,order:+e.target.value})} style={{ marginBottom:20 }} />
+      <div style={{ display:'flex', gap:10 }}>
+        <button className="btn-primary" onClick={save}>{sub ? 'حفظ التعديل' : 'إضافة'}</button>
+        <button className="btn-ghost" onClick={onClose}>إلغاء</button>
+      </div>
+    </Modal>
+  )
+}
+
+// ── News Modal ──
+function NewsModal({ item, onClose, notify }) {
+  const [form, setForm] = useState({ title:item?.title||'', body:item?.body||'', urgent:item?.urgent||false })
+
+  const save = async () => {
+    if (!form.title.trim() || !form.body.trim()) return
+    try {
+      if (item) {
+        await updateDoc(doc(db,'news',item.id), form)
+        notify('تم تحديث الخبر ✓')
+      } else {
+        await addDoc(collection(db,'news'), { ...form, ts: serverTimestamp() })
+        notify('تم نشر الخبر ✓')
+      }
+      onClose()
+    } catch(e) { notify('خطأ: ' + e.message, 'err') }
+  }
+
+  return (
+    <Modal onClose={onClose} title={item ? 'تعديل الخبر' : 'خبر جديد'}>
+      <input className="input-dark" placeholder="عنوان الخبر *" value={form.title} onChange={e=>setForm({...form,title:e.target.value})} style={{ marginBottom:10 }} />
+      <textarea className="input-dark" placeholder="محتوى الخبر *" rows={4} value={form.body} onChange={e=>setForm({...form,body:e.target.value})} style={{ marginBottom:12, resize:'vertical', lineHeight:1.7 }} />
+      <label style={{ display:'flex', alignItems:'center', gap:10, marginBottom:20, cursor:'pointer' }} onClick={()=>setForm({...form,urgent:!form.urgent})}>
+        <div style={{ width:20, height:20, border:`2px solid ${form.urgent?'#ef4444':'#333'}`, background:form.urgent?'#ef4444':'transparent', display:'flex', alignItems:'center', justifyContent:'center', transition:'all .15s', flexShrink:0 }}>
+          {form.urgent && <span style={{ color:'#fff', fontSize:12 }}>✓</span>}
+        </div>
+        <span style={{ fontSize:13, color:'#888' }}>تمييز كخبر عاجل</span>
+      </label>
+      <div style={{ display:'flex', gap:10 }}>
+        <button className="btn-primary" onClick={save}>{item ? 'حفظ' : 'نشر الخبر'}</button>
+        <button className="btn-ghost" onClick={onClose}>إلغاء</button>
+      </div>
+    </Modal>
+  )
+}
+
+// ── Helpers ──
+function AdminHead({ title, sub, children }) {
+  return (
+    <div style={S.adminHead}>
+      <div><h2 style={S.adminTitle}>{title}</h2><p style={S.adminSub}>{sub}</p></div>
+      <div>{children}</div>
+    </div>
+  )
+}
+function EmptyState({ label }) {
+  return <div style={{ textAlign:'center', padding:'50px 0', color:'#333', fontSize:14 }}>{label}</div>
+}
+function Modal({ children, onClose, title }) {
+  return (
+    <div className="fade-in" style={S.overlay} onClick={e=>e.target===e.currentTarget&&onClose()}>
+      <div className="modal-box animate-in">
+        <div style={{ display:'flex', justifyContent:'space-between', alignItems:'center', marginBottom: title?20:4 }}>
+          {title ? <div style={{ fontSize:15, color:'#e8e8e8', fontWeight:600 }}>{title}</div> : <div/>}
+          <button onClick={onClose} style={{ background:'transparent', border:'none', color:'#555', fontSize:20, cursor:'pointer', lineHeight:1 }}>×</button>
+        </div>
+        {children}
+      </div>
+    </div>
+  )
+}
+function WAIcon({ size=20 }) {
+  return (
+    <svg width={size} height={size} viewBox="0 0 24 24" fill="none">
+      <path d="M17.472 14.382c-.297-.149-1.758-.867-2.03-.967-.273-.099-.471-.148-.67.15-.197.297-.767.966-.94 1.164-.173.199-.347.223-.644.075-.297-.15-1.255-.463-2.39-1.475-.883-.788-1.48-1.761-1.653-2.059-.173-.297-.018-.458.13-.606.134-.133.298-.347.446-.52.149-.174.198-.298.298-.497.099-.198.05-.371-.025-.52-.075-.149-.669-1.612-.916-2.207-.242-.579-.487-.5-.669-.51-.173-.008-.371-.01-.57-.01-.198 0-.52.074-.792.372-.272.297-1.04 1.016-1.04 2.479 0 1.462 1.065 2.875 1.213 3.074.149.198 2.096 3.2 5.077 4.487.709.306 1.262.489 1.694.625.712.227 1.36.195 1.871.118.571-.085 1.758-.719 2.006-1.413.248-.694.248-1.289.173-1.413-.074-.124-.272-.198-.57-.347m-5.421 7.403h-.004a9.87 9.87 0 01-5.031-1.378l-.361-.214-3.741.982.998-3.648-.235-.374a9.86 9.86 0 01-1.51-5.26c.001-5.45 4.436-9.884 9.888-9.884 2.64 0 5.122 1.03 6.988 2.898a9.825 9.825 0 012.893 6.994c-.003 5.45-4.437 9.884-9.885 9.884m8.413-18.297A11.815 11.815 0 0012.05 0C5.495 0 .16 5.335.157 11.892c0 2.096.547 4.142 1.588 5.945L.057 24l6.305-1.654a11.882 11.882 0 005.683 1.448h.005c6.554 0 11.89-5.335 11.893-11.893a11.821 11.821 0 00-3.48-8.413z" fill="#4ade80"/>
+    </svg>
+  )
+}
+
+// ══════════════════════════════════════════════════════════════════════════════
+//  STYLES
+// ══════════════════════════════════════════════════════════════════════════════
+const S = {
+  app:          { fontFamily:"'Cairo','Tajawal',sans-serif", direction:'rtl', minHeight:'100vh', background:'#060608', color:'#e0e0e0' },
+  page:         { maxWidth:980, margin:'0 auto', padding:'0 18px 70px' },
+
+  // Header
+  header:       { position:'relative', padding:'0 0 30px', marginBottom:32, overflow:'hidden' },
+  headerBg:     { position:'absolute', inset:0, background:'linear-gradient(135deg,#0d1f0d 0%,#060608 50%,#0d0d1f 100%)', zIndex:0 },
+  headerContent:{ position:'relative', zIndex:1, display:'flex', justifyContent:'space-between', alignItems:'center', paddingTop:28 },
+  logoWrap:     { display:'flex', alignItems:'center', gap:18 },
+  logo:         { width:68, height:68, objectFit:'contain', filter:'drop-shadow(0 0 12px rgba(74,222,128,.25))' },
+  siteTag:      { fontSize:10, letterSpacing:'3px', color:'#4ade80', textTransform:'uppercase', marginBottom:4 },
+  siteTitle:    { fontSize:'clamp(22px,4vw,36px)', fontWeight:700, color:'#f0f0f0', letterSpacing:'-0.5px', lineHeight:1.1 },
+  siteSub:      { fontSize:12, color:'#555', marginTop:6 },
+
+  // Tip
+  tipBanner:    { background:'linear-gradient(90deg,#0d1f0d,#060608)', border:'1px solid #1a3a1a', borderRight:'3px solid #4ade80', padding:'14px 18px', marginBottom:36, display:'flex', gap:12, alignItems:'flex-start', borderRadius:2 },
+  tipIcon:      { fontSize:16, flexShrink:0, marginTop:1 },
+  tipText:      { fontSize:13, color:'#9a9a9a', lineHeight:1.7, fontWeight:300 },
+
+  // Section
+  section:      { marginBottom:44 },
+  sectionHead:  { display:'flex', alignItems:'center', gap:10, marginBottom:18 },
+  sectionLabel: { fontSize:11, letterSpacing:'2px', color:'#555', textTransform:'uppercase', whiteSpace:'nowrap' },
+  sectionLine:  { flex:1, height:1, background:'linear-gradient(90deg,#1a1a1a,transparent)' },
+  sectionBadge: { fontSize:9, background:'#2a1515', color:'#f87171', border:'1px solid #4a2020', padding:'2px 8px', letterSpacing:'1px' },
+
+  // Subject Grid
+  subGrid:      { display:'grid', gridTemplateColumns:'repeat(auto-fill,minmax(240px,1fr))', gap:14 },
+  subTile:      { background:'var(--tile-bg,#1a2a1a)', border:'1px solid rgba(255,255,255,.06)', padding:'22px 20px', cursor:'pointer', position:'relative', overflow:'hidden', transition:'all .25s' },
+  tileAccent:   { position:'absolute', top:0, right:0, width:3, height:'100%', background:'linear-gradient(180deg,#4ade80,transparent)' },
+  tileIcon:     { fontSize:26, marginBottom:14 },
+  tileName:     { fontSize:15, fontWeight:600, color:'#e8e8e8', marginBottom:6 },
+  tileDesc:     { fontSize:12, color:'#666', lineHeight:1.5, marginBottom:16 },
+  tileFoot:     { display:'flex', justifyContent:'space-between', alignItems:'center' },
+  tileCount:    { fontSize:11, color:'#444' },
+  tileArrow:    { fontSize:18, color:'#4ade80', opacity:.6 },
+
+  // News
+  newsList:     { display:'flex', flexDirection:'column', gap:10 },
+  newsTop:      { display:'flex', alignItems:'flex-start', gap:10 },
+  newsTitle:    { fontSize:14, color:'#d8d8d8', fontWeight:600, overflow:'hidden', textOverflow:'ellipsis', whiteSpace:'nowrap' },
+  newsPreview:  { fontSize:12, color:'#555', marginTop:5, overflow:'hidden', textOverflow:'ellipsis', whiteSpace:'nowrap' },
+  newsBody:     { fontSize:13, color:'#999', lineHeight:1.8 },
+  newsMeta:     { display:'flex', justifyContent:'space-between', alignItems:'center', marginTop:12 },
+  newsTime:     { fontSize:11, color:'#444' },
+  newsChevron:  { fontSize:10, color:'#555', flexShrink:0 },
+  urgentBadge:  { fontSize:10, background:'#2a1515', color:'#f87171', border:'1px solid #5a2020', padding:'2px 8px', flexShrink:0, letterSpacing:'.5px' },
+
+  // Footer / Contact
+  footer:       { borderTop:'1px solid #111', paddingTop:32, marginTop:16 },
+  contactCard:  { background:'#0c0c0c', border:'1px solid #1a1a1a', padding:'22px 24px', marginBottom:20 },
+  contactHead:  { display:'flex', alignItems:'center', gap:10, fontSize:11, letterSpacing:'2px', color:'#555', textTransform:'uppercase', marginBottom:20 },
+  contactIcon:  { color:'#4ade80' },
+  contactGrid:  { display:'grid', gridTemplateColumns:'repeat(auto-fill,minmax(220px,1fr))', gap:16 },
+  contactItem:  { background:'#111', border:'1px solid #1a1a1a', padding:'16px 18px' },
+  contactName:  { fontSize:11, color:'#666', letterSpacing:'1px', textTransform:'uppercase', marginBottom:6 },
+  contactNum:   { fontSize:15, color:'#4ade80', fontWeight:600, marginBottom:12 },
+  footerBar:    { display:'flex', justifyContent:'space-between', alignItems:'center', fontSize:11, color:'#2a2a2a' },
+
+  // Login
+  loginWrap:    { minHeight:'100vh', display:'flex', alignItems:'center', justifyContent:'center', padding:16, background:'#060608' },
+  loginCard:    { width:'100%', maxWidth:380, background:'#0c0c0c', border:'1px solid #1a1a1a', padding:40 },
+  loginTitle:   { fontSize:16, fontWeight:600, color:'#e8e8e8', textAlign:'center' },
+  loginSub:     { fontSize:11, color:'#444', textAlign:'center', marginTop:4, letterSpacing:'1px' },
+  loginErr:     { fontSize:12, color:'#ef4444', textAlign:'center', marginBottom:8 },
+  backBtn:      { width:'100%', background:'transparent', border:'none', color:'#333', fontSize:12, marginTop:16, cursor:'pointer', padding:'8px 0' },
+
+  // Admin
+  adminWrap:    { display:'flex', minHeight:'100vh' },
+  sidebar:      { width:220, background:'#080808', borderLeft:'1px solid #111', padding:'28px 0', display:'flex', flexDirection:'column', position:'sticky', top:0, height:'100vh', flexShrink:0 },
+  sideTop:      { padding:'0 20px 24px', borderBottom:'1px solid #111', marginBottom:12 },
+  sideName:     { fontSize:13, fontWeight:600, color:'#e8e8e8', textAlign:'center', marginBottom:4 },
+  sideSub:      { fontSize:10, color:'#444', textAlign:'center', letterSpacing:'1px' },
+  sideNav:      { flex:1, padding:'8px 12px', display:'flex', flexDirection:'column', gap:4 },
+  adminMain:    { flex:1, padding:'36px 32px', overflowY:'auto' },
+  adminHead:    { display:'flex', justifyContent:'space-between', alignItems:'flex-start', marginBottom:24, paddingBottom:20, borderBottom:'1px solid #111' },
+  adminTitle:   { fontSize:20, fontWeight:600, color:'#e8e8e8', marginBottom:4 },
+  adminSub:     { fontSize:12, color:'#555' },
+  adminRow:     { background:'#0c0c0c', border:'1px solid #1a1a1a', marginBottom:10 },
+  adminRowHead: { padding:'16px 18px', display:'flex', alignItems:'center', gap:14 },
+  adminRowIcon: { fontSize:22, flexShrink:0 },
+  adminRowName: { fontSize:14, color:'#d8d8d8', fontWeight:600, marginBottom:3 },
+  adminRowMeta: { fontSize:11, color:'#555' },
+  adminRowBody: { padding:'12px 18px 16px', borderTop:'1px solid #111', background:'#090909' },
+  adminFileRow: { display:'flex', alignItems:'center', gap:10, padding:'9px 12px', background:'#0a0a0a', border:'1px solid #141414', marginBottom:6 },
+  fileExtBadge: { fontSize:10, background:'#1a2a1a', color:'#4ade80', border:'1px solid #1e3a1e', padding:'2px 7px', fontWeight:600, flexShrink:0 },
+
+  // Upload
+  uploadArea:   { marginTop:12, paddingTop:12, borderTop:'1px dashed #1a1a1a' },
+  progressWrap: { background:'#111', border:'1px solid #1a3a1a', height:32, position:'relative', overflow:'hidden' },
+  progressBar:  { position:'absolute', top:0, right:0, height:'100%', background:'linear-gradient(90deg,#1a5c1a,#4ade80)', transition:'width .3s' },
+  progressLabel:{ position:'absolute', inset:0, display:'flex', alignItems:'center', justifyContent:'center', fontSize:12, color:'#4ade80', zIndex:1 },
+
+  // Config
+  configSection:{ background:'#0c0c0c', border:'1px solid #1a1a1a', padding:'22px', marginBottom:16 },
+  configSectionTitle: { fontSize:13, color:'#888', marginBottom:14, fontWeight:600 },
+  contactEditRow:{ display:'flex', gap:8, alignItems:'center', marginBottom:8, flexWrap:'wrap' },
+  checkLabel:   { display:'flex', alignItems:'center', gap:6, fontSize:12, color:'#666', cursor:'pointer', flexShrink:0 },
+
+  // Modal
+  overlay:      { position:'fixed', inset:0, background:'rgba(0,0,0,.92)', zIndex:1000, display:'flex', alignItems:'center', justifyContent:'center', padding:16 },
+
+  // File list
+  fileList:     { display:'flex', flexDirection:'column', gap:8 },
+  fileRow:      { display:'flex', alignItems:'center', gap:12, padding:'13px 16px', background:'#0f0f0f', border:'1px solid #1a1a1a', transition:'all .15s' },
+  fileExt:      { fontSize:10, background:'#1a2a1a', color:'#4ade80', border:'1px solid #1e3a1e', padding:'3px 8px', fontWeight:700, flexShrink:0 },
+  fileName:     { fontSize:13, color:'#ccc' },
+  fileSize:     { fontSize:11, color:'#555', marginTop:2 },
+  fileArrow:    { fontSize:11, color:'#4ade80', flexShrink:0, whiteSpace:'nowrap' },
+
+  // Modal hero
+  modalHero:    { display:'flex', alignItems:'center', gap:16, marginBottom:24, paddingBottom:20, borderBottom:'1px solid #111' },
+  modalIcon:    { fontSize:36, flexShrink:0 },
+  modalTitle:   { fontSize:20, fontWeight:700, color:'#f0f0f0', marginBottom:4 },
+  modalDesc:    { fontSize:13, color:'#666' },
+}
+
+const CSS = `
+  *{box-sizing:border-box;margin:0;padding:0}
+  ::-webkit-scrollbar{width:5px;height:5px}
+  ::-webkit-scrollbar-track{background:#080808}
+  ::-webkit-scrollbar-thumb{background:#1e1e1e;border-radius:3px}
+  ::-webkit-scrollbar-thumb:hover{background:#2e2e2e}
+  input,textarea,select{outline:none;font-family:inherit;direction:rtl}
+  button{cursor:pointer;font-family:inherit}
+  a{color:inherit;text-decoration:none}
+
+  /* Buttons */
+  .btn-primary{background:linear-gradient(135deg,#1a5c1a,#2a7c2a);color:#e0ffe0;border:none;padding:10px 22px;font-size:13px;font-weight:600;letter-spacing:.5px;transition:all .2s;font-family:inherit}
+  .btn-primary:hover{background:linear-gradient(135deg,#2a7c2a,#3a9c3a);transform:translateY(-1px)}
+  .btn-ghost{background:transparent;color:#777;border:1px solid #252525;padding:8px 16px;font-size:12px;transition:all .2s;font-family:inherit}
+  .btn-ghost:hover{border-color:#4ade80;color:#4ade80}
+  .btn-ghost.sm{padding:5px 10px;font-size:11px}
+  .btn-danger{background:transparent;color:#ef4444;border:1px solid #3a1515;padding:8px 14px;font-size:12px;transition:all .2s;font-family:inherit}
+  .btn-danger:hover{background:#1a0808}
+  .btn-danger.sm{padding:5px 8px;font-size:11px}
+  .btn-wa{background:#0f1f0f;color:#4ade80;border:1px solid #1e3a1e;padding:9px 16px;font-size:12px;display:flex;align-items:center;gap:8px;width:100%;justify-content:center;font-family:inherit;transition:all .2s;font-weight:600}
+  .btn-wa:hover{background:#1a2f1a;border-color:#2a5a2a}
+  .btn-logout{background:transparent;border:1px solid #2a1515;color:#ef4444;padding:8px 16px;font-size:12px;margin:16px;font-family:inherit;transition:all .2s}
+  .btn-logout:hover{background:#1a0808}
+  .admin-btn{background:transparent;border:1px solid #1e3a1e;color:#4ade80;padding:7px 16px;font-size:11px;letter-spacing:1px;font-family:inherit;transition:all .2s}
+  .admin-btn:hover{background:#0f1f0f}
+
+  /* Nav */
+  .nav-btn{background:transparent;border:none;color:#555;padding:10px 16px;font-size:13px;text-align:right;display:flex;align-items:center;gap:10px;width:100%;transition:all .2s;font-family:inherit;border-right:2px solid transparent}
+  .nav-btn:hover{color:#9a9a9a;background:#0e0e0e}
+  .nav-btn.active{color:#4ade80;background:#0d1f0d;border-right-color:#4ade80}
+
+  /* Inputs */
+  .input-dark{background:#0e0e0e;border:1px solid #1e1e1e;color:#e8e8e8;padding:10px 14px;font-size:13px;width:100%;transition:border .2s;font-family:inherit}
+  .input-dark:focus{border-color:#4ade80}
+  .input-dark::placeholder{color:#3a3a3a}
+
+  /* Cards */
+  .sub-tile:hover{border-color:rgba(74,222,128,.2)!important;transform:translateY(-2px)}
+  .file-row:hover{background:#141414!important;border-color:#2a2a2a!important}
+  .news-item{background:#0c0c0c;border:1px solid #1a1a1a;padding:16px 18px;cursor:pointer;transition:all .2s}
+  .news-item:hover{background:#0f0f0f;border-color:#2a2a2a}
+  .news-item.urgent{border-color:#3a2020}
+  .news-item.urgent:hover{border-color:#5a2020}
+
+  /* Upload */
+  .upload-btn{background:transparent;border:1px dashed #2a3a2a;color:#4ade80;padding:10px 20px;font-size:12px;width:100%;font-family:inherit;transition:all .2s;letter-spacing:.5px}
+  .upload-btn:hover{background:#0d1f0d;border-style:solid}
+
+  /* Copy btn */
+  .copy-btn{background:transparent;border:1px solid #252525;color:#666;padding:5px 12px;font-size:11px;cursor:pointer;transition:all .2s;font-family:inherit}
+  .copy-btn:hover{border-color:#4ade80;color:#4ade80}
+  .copy-btn.copied{background:#0d2b0d;border-color:#1a5c1a;color:#4ade80}
+
+  /* Modal */
+  .modal-box{background:#0c0c0c;border:1px solid #1e1e1e;padding:30px;width:100%;max-width:500px;max-height:90vh;overflow-y:auto}
+
+  /* Toast */
+  .toast{position:fixed;top:20px;left:50%;transform:translateX(-50%);z-index:9999;border:1px solid;padding:10px 28px;font-size:13px;letter-spacing:.3px;white-space:nowrap;font-family:inherit}
+
+  /* Animations */
+  @keyframes slideIn{from{opacity:0;transform:translateY(10px)}to{opacity:1;transform:translateY(0)}}
+  @keyframes fadeIn{from{opacity:0}to{opacity:1}}
+  @keyframes spin{to{transform:rotate(360deg)}}
+  @keyframes pulse{0%,100%{opacity:1}50%{opacity:.3}}
+  .animate-in{animation:slideIn .3s ease forwards}
+  .fade-in{animation:fadeIn .2s ease forwards}
+  .spin{animation:spin .8s linear infinite}
+
+  /* Responsive */
+  @media(max-width:768px){
+    .modal-box{margin:12px;padding:22px;max-height:85vh}
+    .admin-wrap-grid{flex-direction:column!important}
+  }
+  @media(max-width:600px){
+    .sub-grid{grid-template-columns:1fr 1fr!important}
+  }
+`
